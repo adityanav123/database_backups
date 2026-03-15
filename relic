@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+# -e : Exit on Error (will exit the script immediately if any command returns != 0)
+# -u : Unset Vars are errors
+# -o pipefail : Fail on Pipeline Errors. (Eg. Cmd1 | Cmd2) in case of -o pipefail, if any command fails, the whole command will fail and will exit the script
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)" # current working dir
+env_file="${script_dir}/.bak_env"
+
+if [[ -f "$env_file" ]]; then
+    source "$env_file"
+else
+    echo "Warning: .bak_env not found"
+    exit 1
+fi
+
+# db creds
+db_user="${DB_USER:-user_name}"
+db_pass="${DB_PASS:-passwd}"
+db_name="${DB_NAME:-db_name}"
+db_host="${DB_HOST:-localhost}"
+db_port="${DB_PORT:-3306}"
+
+
+# backup info
+backup_dir="${BACKUP_DIR:-/var/db_backups/${db_name}}"
+backup_retention_time="${BACKUP_RETENTION_TIME:-30}" # 30 days
+COMPRESS="${COMPRESS_BAK:-true}"
+MAX_BACKUPS="${MAX_BACKUPS_STORED:-50}"
+LOG_FILE="${LOG_FILE:-${backup_dir}/backup.log}"
+METADATA_FILE="${METADATA_FILE:-${backup_dir}/.backup.metadata.json}"
+
+# # Load Overrides
+# [[ -f "$env_file" ]] && source "$env_file"
+
+
+# Mariadb # MySQL
+get_db_auth() {
+    local auth="-u${db_user}"
+    [[ -n "$db_pass" ]] && auth+=" -p${db_pass}"
+    auth+=" -h${db_host} -P${db_port}"
+    echo "$auth"
+}
+
+ensure_bak_dir() {
+    if [[ ! -d "$backup_dir" ]]; then
+        # create dir
+        mkdir -p "$backup_dir"
+        echo "created backup dir = ${backup_dir}"
+    fi
+}
+
+get_dump_command() {
+    if command -v mariadb-dump &>/dev/null; then
+        echo "mariadbdump"
+    else
+        echo "mysqldump"
+    fi
+}
+
+# mariadb / mysql
+get_restore_cmd() {
+    if command -v mariadb &>/dev/null; then
+        echo "mariadb"
+    else
+        echo "mysql"
+    fi
+}
+
+save_meta() {
+    local filename="$1" size="$2" duration="$3" db="$4" timestamp="$5" checksum="$6"
+    mkdir -p "$(dirname "$METADATA_FILE")"
+
+    # push to file
+    echo "{\"file\":\"${filename}\",\"size\":${size},\"duration\":${duration},\"db\":\"${db}\",\"timestamp\":\"${timestamp}\",\"checksum\":\"${checksum}\"}" >> "$METADATA_FILE"
+    echo "metadata written.. ok"
+}
+
+remove_metadata_entry() {
+    local filename="$1"
+    if [[ -f "$METADATA_FILE" ]]; then
+        local tmp="${METADATA_FILE}.tmp"
+        grep -v "\"file\":\"${filename}\"" "$METADATA_FILE" > "$tmp" 2>/dev/null || true
+        mv "$tmp" "$METADATA_FILE"
+    fi
+}
+
+
+size_convert() {
+    local bytes=$1
+    if   (( bytes >= 1073741824 )); then echo "$(echo "scale=2; $bytes/1073741824" | bc) GB"
+    elif (( bytes >= 1048576 ));    then echo "$(echo "scale=2; $bytes/1048576" | bc) MB"
+    elif (( bytes >= 1024 ));       then echo "$(echo "scale=2; $bytes/1024" | bc) KB"
+    else echo "${bytes} B"
+    fi
+}
+
+# do backup
+perform_bak() {
+    ensure_bak_dir
+
+    local dump_cmd auth timestamp filename filepath base_name
+    dump_cmd="$(get_dump_command)"
+    auth="$(get_db_auth)"
+    timestamp="$(date '+%Y-%m-%d_%H-%M-%S')"
+    base_name="${db_name}_${timestamp}"
+
+    local filter extension
+    if [[ "$COMPRESS" == "true" ]]; then
+        filter="zstd -T0" # max speed, use all cores
+        extension=".sql.zst"
+    else
+        filter="cat"
+        extension=".sql"
+    fi
+
+    filename="${base_name}${extension}"
+    filepath="${backup_dir}/${filename}"
+
+    echo "Starting backup at: ${filepath}"
+
+    local start_time end_time duration size checksum
+    start_time=$(date +%s)
+
+    local dump_args=(
+        "--single-transaction"
+        "--routines"
+        "--triggers"
+        "--events"
+        "--add-drop-database"
+        "--databases" "$db_name"
+    )
+
+    # perfom dumping
+    $dump_cmd $auth "${dump_args[@]}" 2>>"$LOG_FILE" | $filter > "$filepath"
+
+    end_time=$(date +%s)
+    duration=$(( end_time - start_time ))
+
+    if [[ ! -f "$filepath" ]] || [[ ! -s "$filepath" ]]; then
+    # failure
+        rm -f "$filepath"
+        echo "Failed backup!"
+        exit 1
+    fi
+
+    # fetch backup meta
+    size=$(stat -c%s "$filepath" 2>/dev/null || stat -f%z "$filepath" 2>/dev/null)
+    checksum=$(sha256sum "$filepath" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$filepath" | awk '{print $1}')
+
+    save_meta "$filename" "$size" "$duration" "$db_name" "$timestamp" "$checksum"
+
+    echo "backup done> ... ok"
+    echo "  File: ${filename}"
+    echo "  Size: $(size_convert "$size")"
+    echo "  Duration: ${duration}s"
+    echo "  Checksum: ${checksum:0:16}.."
+
+    # cleanup
+    local backup_count
+    backup_count=$(find "$backup_dir" -maxdepth 1 -name "${db_name}_*.sql*" | wc -l)
+
+    if (( backup_count > MAX_BACKUPS )); then
+        local excess=$(( backup_count - MAX_BACKUPS ))
+        echo "clearing backups!"
+        find "$backup_dir" -maxdepth 1 -name "${db_name}_*.sql*" | sort | head -n "$excess" \
+    | while read -r old_file; do
+            local old_name
+            old_name="$(basename "$old_file")"
+            rm -f "$old_file"
+            remove_metadata_entry "$old_name"
+            echo "old db-backup removed: ${old_name}"
+        done
+    fi
+}
+
+# do db restore
+perform_restore() {
+    local target="$1" filepath=""
+
+    if [[ "$target" == "latest" ]]; then
+        #  most recently modified matching file
+        filepath=$(find "$backup_dir" -maxdepth 1 -name "${db_name}_*.sql*" | sort | tail -1)
+        if [[ -z "$filepath" ]]; then
+            echo "no backups found!"
+            exit 1
+        fi
+    elif [[ "$target" =~ ^[0-9]+$ ]]; then
+        local backups_sorted=()
+        while IFS= read -r -d '' file; do
+            backups_sorted+=("$file")
+        done < <(find "$backup_dir" -maxdepth 1 -name "${db_name}_*.sql*" -print0 | sort -z)
+
+        local idx=$(( target - 1 ))
+        if (( idx < 0 || idx >= ${#backups_sorted[@]} )); then
+            echo "invalid backup index to restore!"
+            exit 1
+        fi
+
+        filepath="${backups_sorted[$idx]}"
+    elif [[ -f "$target" ]]; then
+        filepath="$target"
+    elif [[ -f "${backup_dir}/${target}" ]]; then
+        filepath="${backup_dir}/${target}"
+    else
+        echo "backup file not found!"
+        exit 1
+    fi
+
+    echo "[backup-file] : ${filepath}"
+
+    local fname
+    fname="$(basename "$filepath")"
+    local fsize
+    fsize=$(stat -c%s "$filepath" 2>/dev/null || stat -f%z "$filepath" 2>/dev/null)
+
+    echo "warning: will overwrite the db!"
+    echo "a safety backup will be created before restoring."
+
+    echo "safety backup creation.. start"
+
+    local safety_filter="cat"
+    local safety_ext=".sql"
+    if [[ "$COMPRESS" == "true" ]]; then
+        safety_filter="zstd -T0"
+        safety_ext=".sql.zst"
+    fi
+
+    local safety_name="${db_name}_pre-restore_$(date '+%Y-%m-%d_%H-%M-%S')${safety_ext}"
+    local safety_path="${backup_dir}/${safety_name}"
+
+    local auth
+    auth="$(get_db_auth)"
+    local dump_cmd
+    dump_cmd="$(get_dump_command)"
+
+    $dump_cmd $auth --single-transaction --databases "$db_name" 2>>"$LOG_FILE" | $safety_filter > "$safety_path"
+
+    # restore
+    local restore_cmd
+    restore_cmd="$(get_restore_cmd)"
+    local start_time end_time duration
+    start_time=$(date +%s)
+
+    if [[ "$fname" == *.zst ]]; then
+        zstd -dc "$filepath" | $restore_cmd $auth "$db_name" 2>>"$LOG_FILE"
+    else
+        $restore_cmd $auth "$db_name" < "$filepath" 2>>"$LOG_FILE"
+    fi
+
+    end_time=$(date +%s)
+    duration=$(( end_time - start_time ))
+
+    echo "Restore: complete in ${duration}s!"
+}
+
+get_status() {
+    ensure_bak_dir
+
+    local backups=()
+    while IFS= read -r -d '' file; do
+        backups+=("$file")
+    done < <(find "$backup_dir" -maxdepth 1 -name "${db_name}_*.sql*" -print0 | sort -z)
+
+    local count=${#backups[@]}
+    local now
+    now=$(date +%s)
+
+    echo "Backup Status for DB: ${db_name}"
+
+    if (( count == 0 )); then
+        echo "No backups found."
+        return
+    fi
+
+    local total_size=0
+    for f in "${backups[@]}"; do
+        local s
+        s=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null)
+        total_size=$(( total_size + s ))
+    done
+
+    local latest="${backups[$((count - 1))]}"
+    local latest_time
+    latest_time=$(stat -c%Y "$latest" 2>/dev/null || stat -f%m "$latest" 2>/dev/null)
+    local age=$(( (now - latest_time) / 86400 ))
+
+    echo "Total Backups: ${count}"
+    echo "Total Size: $(size_convert "$total_size")"
+    echo "Latest Backup: $(basename "$latest") (age: ${age} days)"
+
+    local cwidx=5 cwfile=50 cwsz=12 cwdate=26 cwage=12
+
+    printf "\n| %-${cwidx}s | %-${cwfile}s | %-${cwsz}s | %-${cwdate}s | %-${cwage}s |\n" "Index" "Filename" "Size" "Created At" "Age (days)"
+
+    printf "|-%s-|-%s-|-%s-|-%s-|-%s-|\n" \
+        "$(printf "%${cwidx}s" "" | tr " " "-")" \
+        "$(printf "%${cwfile}s" "" | tr " " "-")" \
+        "$(printf "%${cwsz}s" "" | tr " " "-")" \
+        "$(printf "%${cwdate}s" "" | tr " " "-")" \
+        "$(printf "%${cwage}s" "" | tr " " "-")"
+
+    for i in "${!backups[@]}"; do
+        local f="${backups[i]}"
+        local s ctime ctimestamp f_age
+        s=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null)
+        ctime=$(stat -c%y "$f" 2>/dev/null || stat -f%Sm "$f" 2>/dev/null)
+        ctimestamp=$(stat -c%Y "$f" 2>/dev/null || stat -f%m "$f" 2>/dev/null)
+        f_age=$(( (now - ctimestamp) / 86400 ))
+
+        printf "| %-${cwidx}s | %-${cwfile}s | %-${cwsz}s | %-${cwdate}s | %-${cwage}s |\n" "$((i+1))" "$(basename "$f")" "$(size_convert "$s")" "$ctime" "$f_age"
+    done
+
+    echo ""
+}
+
+## start
+main() {
+    local action="${1:-backup}"
+    case "$action" in
+        backup)
+            perform_bak
+            ;;
+        restore)
+            if [[ -z "${2:-}" ]]; then
+                echo "restore target not specified! (latest / index / filename)"
+                echo "Help: Eg. To restore the latest, $0 restore latest"
+                exit 1
+            fi
+            perform_restore "$2"
+            ;;
+        status)
+            get_status
+            ;;
+        h|help|--help|-h)
+            echo "Usage: $0 [action] [restore-target]"
+            echo "Actions:"
+            echo "  backup           - Take a backup of the database"
+            echo "  restore [target] - Restore the database from a backup. Target can be 'latest', an index number from the status list, or a specific backup filename."
+            echo "  status           - Show the status of existing backups"
+            ;;
+        *)
+            echo "invalid action! use backup / restore"
+            echo "Help: $0 backup|restore|status [restore-target]"
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
